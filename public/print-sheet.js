@@ -7,8 +7,9 @@
 // 帳票番号は 2026-12-07 ユーザー指定で「安-01」に変更(見た目は引き続き Y-Format の本-安全-A0014 に合わせる)
 const PRINT_FORM_CODE = '安-01';
 const PRINT_FORM_TITLE = '運転月報';
-// Y-Format の様式と同じフッター(制定日は元の様式のまま、最終改訂日は Y-Format 側の指定)
-const PRINT_FORM_VERSION = '07/08/06制定　　26/11/17最終改訂';
+// 一般書式になったため(2026-12-07 ユーザー指定)、フッターは制定日・最終改訂日をやめ、
+// Y-Format の一般書式と同じ「番号　帳票名　　保管部署：○○」にする
+const PRINT_FORM_HOKAN = '安全品質保証部';
 const PRINT_ROW_MM = 9; // 日ごとの行の高さ(Y-Format と同じ)
 
 // 列幅(mm)。行先は残りの幅
@@ -165,7 +166,7 @@ function printFooterHtml() {
   return `
     <div class="ps-footer">
       <div class="ps-brand"><img class="ps-mark" src="assets/logo-mark.jpg" alt=""><span class="ps-word">YUDENSHA</span></div>
-      <div class="ps-ver">${PRINT_FORM_CODE}　${PRINT_FORM_TITLE}　　${PRINT_FORM_VERSION}</div>
+      <div class="ps-ver">${PRINT_FORM_CODE}　${PRINT_FORM_TITLE}　　保管部署：${PRINT_FORM_HOKAN}</div>
     </div>`;
 }
 
