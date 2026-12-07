@@ -4,7 +4,8 @@
 // 2枚目：16〜末日・走行距離合計/燃費/給油合計・末日点検
 // 押印欄の安全運転管理者・発行者は、確認・提出した日付と苗字の丸型デート印(date-stamp.js)で表す。
 
-const PRINT_FORM_CODE = '本-安全-A0014';
+// 帳票番号は 2026-12-07 ユーザー指定で「安-01」に変更(見た目は引き続き Y-Format の本-安全-A0014 に合わせる)
+const PRINT_FORM_CODE = '安-01';
 const PRINT_FORM_TITLE = '運転月報';
 // Y-Format の様式と同じフッター(制定日は元の様式のまま、最終改訂日は Y-Format 側の指定)
 const PRINT_FORM_VERSION = '07/08/06制定　　26/11/17最終改訂';
