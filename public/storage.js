@@ -478,9 +478,14 @@ function dayFromSpItem(item) {
     fuelAdded: num(f.FuelAdded),
     fuelSlipChecked: f.FuelSlipChecked === true,
     updatedAt: item.lastModifiedDateTime || null,
-    // 入力した人は SharePoint の「更新者」。取れないときは運転者名
-    updatedBy: (item.lastModifiedBy && item.lastModifiedBy.user && item.lastModifiedBy.user.displayName) || f.Driver || null
+    // 「〇〇さんが入力」の表示は、Firebase 時代と同じく運転者名を優先する(旧データ移行で入れた行は
+    // SharePoint の更新者が移行した人になるため)。運転者が空のときだけ更新者を使う
+    updatedBy: f.Driver || (item.lastModifiedBy && item.lastModifiedBy.user && item.lastModifiedBy.user.displayName) || null
   };
+}
+
+function checklistToSp(list) {
+  return Array.isArray(list) && list.length ? JSON.stringify(list) : null;
 }
 
 function metaToSpFields(key, metaData) {
@@ -492,8 +497,10 @@ function metaToSpFields(key, metaData) {
     PrivateCarLabel: metaData.privateCarLabel || null,
     Year: parsed.year,
     Month: parsed.month,
-    ChecklistMid: JSON.stringify(metaData.checklistMid || []),
-    ChecklistEnd: JSON.stringify(metaData.checklistEnd || []),
+    // 点検表が無い(旧データで未記入のまま等)ときは空の列にする。'[]' を入れると、読み戻したときに
+    // アプリの6項目の空欄を0項目で上書きしてしまうため
+    ChecklistMid: checklistToSp(metaData.checklistMid),
+    ChecklistEnd: checklistToSp(metaData.checklistEnd),
     EndMeter: numberOrNull(metaData.endMeter),
     IssuerConfirmedAt: metaData.issuerConfirmedAt || null,
     IssuerStampName: metaData.issuerStampName || null,
@@ -507,7 +514,7 @@ function metaToSpFields(key, metaData) {
 // アプリ内では「未設定」を空文字で持つ(Firebase時代からの約束。画面側はそれを前提にしている)
 function metaFromSpItem(item) {
   const f = item.fields || {};
-  const parseList = (s) => { try { const v = JSON.parse(s); return Array.isArray(v) ? v : null; } catch { return null; } };
+  const parseList = (s) => { try { const v = JSON.parse(s); return Array.isArray(v) && v.length ? v : null; } catch { return null; } };
   return {
     checklistMid: f.ChecklistMid ? parseList(f.ChecklistMid) : null,
     checklistEnd: f.ChecklistEnd ? parseList(f.ChecklistEnd) : null,
