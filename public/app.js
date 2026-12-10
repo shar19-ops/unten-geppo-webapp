@@ -402,4 +402,5 @@ async function bootstrapApp() {
   }
 }
 
-bootstrapApp();
+// Microsoft 365 のサインインが済んでから起動する(auth.js)
+startWithSignIn(bootstrapApp);
