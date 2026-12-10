@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>旧データ移行(Firebase → SharePoint)</title>
+<!--
+  Firebase の旧データを SharePoint の3リストへ取り込む、管理者用の使い捨てツール。
+  docs/sharepoint-migration.md 5-4 手順5。手元で `npm start` → http://localhost:5174/migrate.html で開く
+  (server.js だけが配る。GitHub Pages / Cloudflare には載らない)。
+
+  元データは scripts/backup-firebase.mjs の書き出し(vehicles.json / logs.json)、または日次バックアップを
+  復号したもの(形は同じ)。列への変換はアプリ本体と同じ関数(public/storage.js)を使う。
+
+  既定では「SharePoint にまだ無い行だけを追加」する。既にある行(アプリで入力された新しい内容かもしれない)は
+  上書きしない。上書きしたいときだけチェックを入れる。
+-->
+<link rel="stylesheet" href="style.css">
+<style>
+  body { padding: 1.25rem; }
+  .mig { max-width: 860px; margin: 0 auto; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1.25rem 1.5rem; }
+  .mig h1 { font-size: 1.2rem; margin: 0 0 0.25rem; }
+  .mig h2 { font-size: 1rem; margin: 1.25rem 0 0.5rem; }
+  .mig p { margin: 0.4rem 0; line-height: 1.6; }
+  .mig table { border-collapse: collapse; width: 100%; margin: 0.5rem 0; }
+  .mig th, .mig td { border: 1px solid var(--border); padding: 0.35rem 0.6rem; text-align: right; }
+  .mig th:first-child, .mig td:first-child { text-align: left; }
+  .mig .row { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; margin: 0.5rem 0; }
+  .mig .log { background: #f6f8fb; border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem 0.75rem; max-height: 260px; overflow: auto; font-size: 0.85rem; white-space: pre-wrap; }
+  .mig .warn { color: var(--danger); font-weight: bold; }
+  .mig .user { color: var(--muted); font-size: 0.85rem; }
+</style>
+</head>
+<body>
+<!-- auth.js が使う要素 -->
+<div class="sign-in-overlay" id="signInOverlay" hidden>
+  <div class="sign-in-dialog">
+    <h2>旧データ移行</h2>
+    <p class="status" id="signInMessage"></p>
+    <p>アプリ(<a href="./">http://localhost:5174/</a>)でサインインしてから、このページを開き直してください。</p>
+    <button type="button" class="btn btn-primary" id="signInBtn" hidden>Microsoft 365 でサインイン</button>
+  </div>
+</div>
+
+<div class="mig" id="migRoot" hidden>
+  <h1>旧データ移行(Firebase → SharePoint)</h1>
+  <p class="user"><span id="authUserBox" hidden>サインイン中：<span id="authUserName"></span> <button type="button" class="btn btn-ghost" id="signOutBtn">サインアウト</button></span></p>
+
+  <h2>1. 元データを選ぶ</h2>
+  <p><code>vehicles.json</code> と <code>logs.json</code> の2つを選んでください(<code>node scripts/backup-firebase.mjs &lt;フォルダ&gt;</code> の書き出し、または日次バックアップを復号したもの)。</p>
+  <div class="row"><input type="file" id="fileInput" accept=".json,application/json" multiple></div>
+
+  <h2>2. 確認する(SharePoint には書き込みません)</h2>
+  <div class="row">
+    <label><input type="checkbox" id="overwriteCheck"> SharePoint に既にある行も、元データの内容で上書きする</label>
+  </div>
+  <div class="row"><button type="button" class="btn" id="planBtn" disabled>確認する</button></div>
+  <div id="planOut"></div>
+
+  <h2>3. 取り込む</h2>
+  <div class="row"><button type="button" class="btn btn-primary" id="runBtn" disabled>SharePoint に取り込む</button></div>
+  <div class="log" id="logOut">(まだ何もしていません)</div>
+</div>
+
+<script src="vendor/msal/msal-browser.min.js"></script>
+<script src="auth.js"></script>
+<script src="storage.js"></script>
+<script>
+// ---------------- 元データ ----------------
+let sourceVehicles = null; // { id: vehicle }
+let sourceLogs = null;     // { key: { days, meta } }
+let plan = null;
+
+function logLine(text) {
+  const el = document.getElementById('logOut');
+  if (el.dataset.started !== '1') { el.textContent = ''; el.dataset.started = '1'; }
+  el.textContent += text + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+
+document.getElementById('fileInput').addEventListener('change', async (e) => {
+  sourceVehicles = null; sourceLogs = null; plan = null;
+  document.getElementById('planOut').textContent = '';
+  document.getElementById('runBtn').disabled = true;
+  for (const file of e.target.files) {
+    const data = JSON.parse(await file.text());
+    if (/vehicles/i.test(file.name)) sourceVehicles = data || {};
+    else if (/logs/i.test(file.name)) sourceLogs = data || {};
+  }
+  const missing = [!sourceVehicles && 'vehicles.json', !sourceLogs && 'logs.json'].filter(Boolean);
+  document.getElementById('planOut').innerHTML = missing.length
+    ? `<p class="warn">${missing.join('・')} が選ばれていません</p>` : '';
+  document.getElementById('planBtn').disabled = missing.length > 0;
+});
+
+// Firebase は日付キーが 1〜31 の数字だと配列で返すことがある(先頭は null)。どちらでも [日, 中身] にする
+function dayEntries(days) {
+  if (!days) return [];
+  return Object.entries(days).filter(([d, day]) => day && /^\d+$/.test(d) && +d >= 1 && +d <= 31);
+}
+
+// 取り込む行を、アプリと同じ変換関数で作る
+function buildSourceRows() {
+  const vehicles = Object.values(sourceVehicles).filter((v) => v && v.id).map((v) => ({
+    key: v.id, label: v.plateNumber || v.id, fields: vehicleToSpFields(v)
+  }));
+  const days = [];
+  const months = [];
+  const monthsSeen = new Set();
+  let skippedKeys = 0;
+  Object.entries(sourceLogs).forEach(([key, entry]) => {
+    if (!entry || !parseMonthlyLogKey(key)) { skippedKeys++; return; }
+    const { year, month } = parseMonthlyLogKey(key);
+    monthsSeen.add(`${year}-${String(month).padStart(2, '0')}`);
+    dayEntries(entry.days).forEach(([d, day]) => {
+      if (!dayHasData(day) && !day.fuelSlipChecked) return; // 何も入っていない日は行を作らない
+      days.push({ key: `${key}_${d}`, label: `${key} ${d}日`, fields: dayToSpFields(key, d, day) });
+    });
+    if (entry.meta) months.push({ key, label: key, fields: metaToSpFields(key, entry.meta) });
+  });
+  return { vehicles, days, months, monthsSeen: [...monthsSeen].sort(), skippedKeys };
+}
+
+// ---------------- SharePoint の今の状態 ----------------
+// 比べるときに、SharePoint が丸めて返す値(日時のミリ秒など)の違いで「変更あり」にならないようにする
+function normalizeForCompare(fields) {
+  const out = {};
+  Object.keys(fields).sort().forEach((k) => {
+    let v = fields[k];
+    if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(v) && !Number.isNaN(Date.parse(v))) {
+      v = new Date(Math.floor(Date.parse(v) / 1000) * 1000).toISOString();
+    }
+    out[k] = v === undefined ? null : v;
+  });
+  return JSON.stringify(out);
+}
+
+async function fetchExisting(listName, keyOf, toFields) {
+  const path = await spItemsPath(listName);
+  const items = await spGetAll(`${path}?$select=id,fields&$expand=fields&$top=500`);
+  const map = new Map();
+  items.forEach((item) => {
+    const key = keyOf(item);
+    if (key) map.set(key, { itemId: item.id, compare: normalizeForCompare(toFields(item)) });
+  });
+  return map;
+}
+
+async function loadExisting() {
+  const [vehicles, days, months] = await Promise.all([
+    fetchExisting(SP_LIST_VEHICLES, (i) => i.fields.VehicleId, (i) => vehicleToSpFields(vehicleFromSpItem(i))),
+    fetchExisting(SP_LIST_DAYS, (i) => i.fields.Title, (i) => dayToSpFields(i.fields.LogKey, i.fields.Day, dayFromSpItem(i))),
+    fetchExisting(SP_LIST_MONTHS, (i) => i.fields.Title, (i) => metaToSpFields(i.fields.Title, {
+      ...metaFromSpItem(i), vehicleId: i.fields.VehicleId || null, privateCarLabel: i.fields.PrivateCarLabel || null
+    }))
+  ]);
+  return { vehicles, days, months };
+}
+
+function classify(rows, existing, overwrite) {
+  const result = { add: [], update: [], same: 0, keep: 0 };
+  rows.forEach((row) => {
+    const cur = existing.get(row.key);
+    if (!cur) { result.add.push(row); return; }
+    if (cur.compare === normalizeForCompare(row.fields)) { result.same++; return; }
+    if (overwrite) result.update.push({ ...row, itemId: cur.itemId });
+    else result.keep++;
+  });
+  return result;
+}
+
+document.getElementById('planBtn').addEventListener('click', async () => {
+  const out = document.getElementById('planOut');
+  out.textContent = 'SharePoint の今の内容を読んでいます…';
+  document.getElementById('runBtn').disabled = true;
+  try {
+    const src = buildSourceRows();
+    const existing = await loadExisting();
+    const overwrite = document.getElementById('overwriteCheck').checked;
+    plan = {
+      overwrite,
+      lists: [
+        { name: SP_LIST_VEHICLES, label: '車両マスタ', total: src.vehicles.length, ...classify(src.vehicles, existing.vehicles, overwrite) },
+        { name: SP_LIST_DAYS, label: '運転月報(日ごと)', total: src.days.length, ...classify(src.days, existing.days, overwrite) },
+        { name: SP_LIST_MONTHS, label: '運転月報_月次', total: src.months.length, ...classify(src.months, existing.months, overwrite) }
+      ]
+    };
+    const rowsHtml = plan.lists.map((l) => `<tr><td>${l.label}</td><td>${l.total}</td><td>${l.add.length}</td>` +
+      `<td>${l.update.length}</td><td>${l.same}</td><td>${l.keep}</td></tr>`).join('');
+    const work = plan.lists.reduce((n, l) => n + l.add.length + l.update.length, 0);
+    out.innerHTML = `
+      <p>元データの月：${src.monthsSeen.join('、') || 'なし'}(${src.monthsSeen.length}か月)${src.skippedKeys ? `<span class="warn">／読めないキー ${src.skippedKeys}件は飛ばします</span>` : ''}</p>
+      <table>
+        <tr><th>リスト</th><th>元データ</th><th>追加</th><th>上書き</th><th>同じ内容</th><th>既にあるので残す</th></tr>
+        ${rowsHtml}
+      </table>
+      <p>${work ? `取り込むと <b>${work}行</b> を書き込みます。` : '書き込む行はありません。'}
+      ${plan.lists.some((l) => l.keep) ? '「既にあるので残す」は SharePoint の内容のまま変えません(上書きするには上のチェックを入れて確認し直してください)。' : ''}</p>`;
+    document.getElementById('runBtn').disabled = work === 0;
+  } catch (err) {
+    out.innerHTML = `<p class="warn">確認できませんでした：${escapeHtml(err.message)}</p>`;
+  }
+});
+
+// ---------------- 書き込み($batch で20件ずつ。混雑(429/503)は待ってやり直す) ----------------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function runBatch(requests) {
+  let pending = requests.map((r, i) => ({ ...r, id: String(i + 1) }));
+  const failures = [];
+  for (let attempt = 0; attempt < 6 && pending.length; attempt++) {
+    if (attempt) await sleep(Math.min(30000, 2000 * 2 ** (attempt - 1)));
+    const res = await graphFetch('/$batch', { method: 'POST', body: { requests: pending.map((r) => ({
+      id: r.id, method: r.method, url: r.url, headers: { 'Content-Type': 'application/json' }, body: r.body
+    })) } });
+    if (res.status === 429 || res.status === 503) {
+      const wait = Number(res.headers.get('Retry-After')) || 0;
+      if (wait) await sleep(wait * 1000);
+      continue;
+    }
+    const data = await spJson(res, '一括書き込み');
+    const byId = new Map((data.responses || []).map((r) => [r.id, r]));
+    const retry = [];
+    let waitSec = 0;
+    pending.forEach((r) => {
+      const resp = byId.get(r.id);
+      const status = resp ? resp.status : 0;
+      if (status >= 200 && status < 300) return;
+      if (status === 409 && r.method === 'POST') return; // 同じ Title がもう入っている(=既にある)
+      if (status === 429 || status === 503 || !resp) {
+        retry.push(r);
+        waitSec = Math.max(waitSec, Number(resp && resp.headers && resp.headers['Retry-After']) || 0);
+        return;
+      }
+      failures.push({ label: r.label, status, message: resp.body && resp.body.error && resp.body.error.message });
+    });
+    pending = retry;
+    if (waitSec) await sleep(waitSec * 1000);
+  }
+  pending.forEach((r) => failures.push({ label: r.label, status: '混雑のため送れず' }));
+  return failures;
+}
+
+document.getElementById('runBtn').addEventListener('click', async () => {
+  if (!plan) return;
+  const work = plan.lists.reduce((n, l) => n + l.add.length + l.update.length, 0);
+  if (!confirm(`SharePoint に ${work}行 を書き込みます。よろしいですか？`)) return;
+  document.getElementById('runBtn').disabled = true;
+  document.getElementById('planBtn').disabled = true;
+  const allFailures = [];
+  try {
+    for (const list of plan.lists) {
+      const path = await spItemsPath(list.name);
+      const requests = [
+        ...list.add.map((r) => ({ method: 'POST', url: path, body: { fields: r.fields }, label: r.label })),
+        ...list.update.map((r) => ({ method: 'PATCH', url: `${path}/${r.itemId}/fields`, body: r.fields, label: r.label }))
+      ];
+      if (!requests.length) { logLine(`${list.label}：書き込みなし`); continue; }
+      let done = 0;
+      for (let i = 0; i < requests.length; i += 20) {
+        const chunk = requests.slice(i, i + 20);
+        const failures = await runBatch(chunk);
+        allFailures.push(...failures.map((f) => ({ ...f, list: list.label })));
+        done += chunk.length;
+        logLine(`${list.label}：${done}/${requests.length}`);
+      }
+    }
+    if (allFailures.length) {
+      logLine(`\n書き込めなかった行：${allFailures.length}件`);
+      allFailures.forEach((f) => logLine(`  ${f.list} ${f.label}：${f.status}${f.message ? ' ' + f.message : ''}`));
+      logLine('もう一度「確認する」→「取り込む」を押すと、入っていない行だけをやり直します。');
+    } else {
+      logLine('\n完了しました。もう一度「確認する」を押すと、すべて「同じ内容」になるはずです。');
+    }
+  } catch (err) {
+    logLine(`\n途中で止まりました：${err.message}`);
+    logLine('もう一度「確認する」→「取り込む」を押すと、入っていない行だけをやり直します。');
+  } finally {
+    document.getElementById('planBtn').disabled = false;
+  }
+});
+
+startWithSignIn(() => { document.getElementById('migRoot').hidden = false; });
+</script>
+</body>
+</html>
