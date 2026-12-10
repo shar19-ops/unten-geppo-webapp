@@ -1,9 +1,14 @@
-// 車両リスト管理画面(社有車・私有車)。データはすべてstorage.js経由(loadVehicles/pushVehicleToCloud/deleteVehicleFromCloud/pushVehiclesToCloud/mergeVehicles)。車両マスタはFirebaseと同期される。
+// 車両リスト管理画面(社有車・私有車)。データはすべてstorage.js経由(loadVehicles/pushVehicleToCloud/deleteVehicleFromCloud/pushVehiclesToCloud/mergeVehicles)。車両マスタはSharePointの「車両マスタ」リストと同期される。
 
 const VEHICLE_TYPE_LABELS = { company: '社有車', private: '私有車' };
 
+// 書き込み失敗時の表示。一般社員は SharePoint の権限で編集を断られる(403)ので、その旨だけ伝える。
+function vehicleWriteErrorMessage(result, action) {
+  return result.forbidden ? '管理者のみ編集できます' : `${action}できませんでした(通信エラー)`;
+}
+
 // 事業所名の並び順(OFFICE_NAMES = storage.jsの支店プルダウンと同じ順)。
-// クラウド同期のたびにFirebaseから返る順序が変わり、車両リストの表示順が
+// クラウド同期のたびに返る順序が変わり、車両リストの表示順が
 // 意図せず入れ替わってしまうため、常にこの順で並べ直す。未登録の事業所名は末尾。
 function officeSortIndex(officeName) {
   const idx = OFFICE_NAMES.indexOf(officeName);
@@ -121,7 +126,7 @@ function renderVehiclesView() {
       if (confirm(`「${v.plateNumber}」を削除します。よろしいですか?`)) {
         const result = await deleteVehicleFromCloud(v.id);
         if (!result.ok) {
-          setVehicleStatus('削除できませんでした(通信エラー)', true);
+          setVehicleStatus(vehicleWriteErrorMessage(result, '削除'), true);
           renderVehiclesView();
           return;
         }
@@ -213,7 +218,7 @@ function renderVehiclesView() {
       document.getElementById('qrReissueConfirmBtn').addEventListener('click', async () => {
         const result = await pushVehicleToCloud({ id: vehicleQrState.vehicle.id, qrToken: generateId() });
         if (!result.ok) {
-          setVehicleStatus('再発行できませんでした(通信エラー)', true);
+          setVehicleStatus(vehicleWriteErrorMessage(result, '再発行'), true);
           renderVehiclesView();
           return;
         }
@@ -415,7 +420,7 @@ async function onVehicleFormSubmit(e) {
   const result = await pushVehicleToCloud(vehicle);
   if (!result.ok) {
     vehicleFormState = vehicle;
-    setVehicleStatus('保存できませんでした(通信エラー)', true);
+    setVehicleStatus(vehicleWriteErrorMessage(result, '保存'), true);
     renderVehiclesView();
     return;
   }
@@ -514,7 +519,7 @@ async function applyVehicleImport(importedList, successMessage) {
   } else {
     const result = await pushVehiclesToCloud(merged);
     if (!result.ok) {
-      setVehicleStatus('保存できませんでした(通信エラー)', true);
+      setVehicleStatus(vehicleWriteErrorMessage(result, '保存'), true);
       renderVehiclesView();
       return;
     }
@@ -564,7 +569,7 @@ async function applyVehicleConflictResolution() {
   });
   const result = await pushVehiclesToCloud(merged);
   if (!result.ok) {
-    setVehicleStatus('保存できませんでした(通信エラー)', true);
+    setVehicleStatus(vehicleWriteErrorMessage(result, '保存'), true);
     renderVehiclesView();
     return;
   }

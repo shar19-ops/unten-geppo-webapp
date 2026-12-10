@@ -1,6 +1,7 @@
 // データアクセス層。vehicles.js/trip-entry.js/report.jsはこのファイルの関数経由でのみ
-// データに触れる。車両マスタ・運転記録(月報・給油記録)ともにFirebase Realtime Databaseと
-// 同期する(syncVehiclesFromCloud/syncLogDayToCloud/syncLogMetaToCloud/syncMonthlyLogFromCloud等)。
+// データに触れる。車両マスタはSharePointの「車両マスタ」リストと同期する(syncVehiclesFromCloud等)。
+// 運転記録(月報・給油記録)は、SharePoint移行の手順3まではFirebase Realtime Databaseと
+// 同期する(syncLogDayToCloud/syncLogMetaToCloud/syncMonthlyLogFromCloud等)。
 // ローカル保存(localStorage)は常に即座に完了し、クラウド送信はその後バックグラウンドで行う。
 
 const VEHICLES_KEY = 'ug_vehicles';
@@ -91,7 +92,7 @@ function saveVehicles(list) {
   localStorage.setItem(VEHICLES_KEY, JSON.stringify(list));
 }
 
-// ---------------- 車両マスタのクラウド同期(Firebase Realtime Database) ----------------
+// ---------------- Firebase Realtime Database(運転記録用。SharePoint移行の手順3で削除する) ----------------
 // Firebase SDKは使わず、素のfetch()のみで読み書きする(ビルド不要という既存方針に合わせる)。
 // ルールは firebase/database.rules.json が正(匿名認証必須。コレクション全体の置き換えは禁止)。
 // DB URLの末尾にスラッシュは付けない。
@@ -167,12 +168,157 @@ async function firebaseFetch(path, options = {}) {
   return fetch(`${FIREBASE_DB_URL}${path}${sep}auth=${token}`, options);
 }
 
+// ---------------- SharePoint(Microsoft Graph)共通 ----------------
+// docs/sharepoint-migration.md の 5-2。通信は auth.js の graphFetch() だけを使う。
+// リストの列は英字の内部名で作ってあり、Graph では内部名で読み書きする。
+const SP_HOST = 'yudensha1.sharepoint.com';
+const SP_SITE_PATH = '/sites/yec-apps';
+const SP_LIST_VEHICLES = '車両マスタ';
+
+// 書き込みが権限不足(403)で断られたことを呼び出し側へ伝えるための印
+class SpForbiddenError extends Error {}
+
+let spSiteIdPromise = null;
+const spListIdPromises = {};
+
+async function spJson(res, what) {
+  if (res.status === 403) throw new SpForbiddenError(`${what}: 403`);
+  if (!res.ok) throw new Error(`${what}: ${res.status}`);
+  return res.status === 204 ? null : res.json();
+}
+
+// サイトIDは起動後1回だけ取りに行く(失敗したら次回やり直す)
+function spSiteId() {
+  if (!spSiteIdPromise) {
+    spSiteIdPromise = graphFetch(`/sites/${SP_HOST}:${SP_SITE_PATH}?$select=id`)
+      .then((res) => spJson(res, 'サイトの取得'))
+      .then((data) => data.id)
+      .catch((err) => { spSiteIdPromise = null; throw err; });
+  }
+  return spSiteIdPromise;
+}
+
+// リストは表示名で探す(車両マスタはURLが Lists/List2/ のため、URLでは探さない)
+function spListId(displayName) {
+  if (!spListIdPromises[displayName]) {
+    spListIdPromises[displayName] = (async () => {
+      const siteId = await spSiteId();
+      const lists = await spGetAll(`/sites/${siteId}/lists?$select=id,displayName`);
+      const found = lists.find((l) => l.displayName === displayName);
+      if (!found) throw new Error(`リスト「${displayName}」が見つかりません`);
+      return found.id;
+    })().catch((err) => { delete spListIdPromises[displayName]; throw err; });
+  }
+  return spListIdPromises[displayName];
+}
+
+async function spItemsPath(displayName) {
+  return `/sites/${await spSiteId()}/lists/${await spListId(displayName)}/items`;
+}
+
+// ページング(@odata.nextLink)を最後までたどって全件返す
+async function spGetAll(path, headers) {
+  const all = [];
+  let next = path;
+  while (next) {
+    const data = await spJson(await graphFetch(next, { headers }), '一覧の取得');
+    all.push(...(data.value || []));
+    next = data['@odata.nextLink'] || null;
+  }
+  return all;
+}
+
+// OData の文字列リテラル('...')用。' は '' に重ねる
+function spQuote(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+// 「日付のみ」の列と、アプリ内の 'YYYY-MM-DD' の変換はこの2つだけで行う。
+// Graph は UTC の ISO 文字列で返す(サイトが東京時間なら 12/10 は '2026-12-09T15:00:00Z')ので、
+// 日本時間に直してから日付を取る。書くときは日本時間の正午で送り、サイトのタイムゾーンが
+// 東京でもUTCでも同じ日付になるようにする。
+function spDateToIso(value) {
+  if (!value) return '';
+  const jst = new Date(Date.parse(value) + 9 * 60 * 60 * 1000);
+  return jst.toISOString().slice(0, 10);
+}
+
+function isoToSpDate(iso) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(iso || '') ? `${iso}T12:00:00+09:00` : null;
+}
+
+// ---------------- 車両マスタのクラウド同期(SharePoint「車両マスタ」) ----------------
+// 一般社員は閲覧のみで、編集は SharePoint の権限で断られる(403)。そのときは
+// { ok: false, forbidden: true } を返し、画面側で「管理者のみ編集できます」と出す。
+const SP_VEHICLE_TYPE = { company: '社有車', private: '私有車' };
+
+function vehicleFromSpItem(item) {
+  const f = item.fields || {};
+  return {
+    id: f.VehicleId || '',
+    plateNumber: f.Title || '',
+    vehicleType: f.VehicleType === SP_VEHICLE_TYPE.private ? 'private' : 'company',
+    nickname: f.Nickname || '',
+    officeName: f.OfficeName || '',
+    vehicleManager: f.VehicleManager || '',
+    managerEmail: f.ManagerEmail || '',
+    permitExpiryDate: spDateToIso(f.PermitExpiryDate),
+    active: f.Active !== false,
+    qrToken: f.QrToken || ''
+  };
+}
+
+// 空にしたい列は null を送る(選択肢・日付の列は '' を受け付けないため)
+function vehicleToSpFields(v) {
+  return {
+    Title: v.plateNumber || '',
+    VehicleId: v.id,
+    VehicleType: SP_VEHICLE_TYPE[v.vehicleType] || SP_VEHICLE_TYPE.company,
+    Nickname: v.nickname || null,
+    OfficeName: v.officeName || null,
+    VehicleManager: vehicleManagerOf(v) || null,
+    ManagerEmail: v.managerEmail || null,
+    PermitExpiryDate: v.vehicleType === 'private' ? isoToSpDate(v.permitExpiryDate) : null,
+    Active: v.active !== false,
+    QrToken: v.qrToken || null
+  };
+}
+
+const VEHICLE_SP_SELECT = 'id,fields&$expand=fields($select=Title,VehicleId,VehicleType,Nickname,OfficeName,VehicleManager,ManagerEmail,PermitExpiryDate,Active,QrToken)';
+
+async function fetchVehicleItemsFromSp() {
+  const path = await spItemsPath(SP_LIST_VEHICLES);
+  return spGetAll(`${path}?$select=${VEHICLE_SP_SELECT}&$top=500`);
+}
+
+async function findVehicleItemId(vehicleId) {
+  const path = await spItemsPath(SP_LIST_VEHICLES);
+  const items = await spGetAll(`${path}?$select=id&$filter=fields/VehicleId eq ${spQuote(vehicleId)}`);
+  return items.length ? items[0].id : null;
+}
+
+// VehicleId で探して、あれば PATCH・無ければ POST。同時に新規作成されて
+// 固有の値の制約で 409 になったら、探し直して PATCH する。
+async function upsertVehicleToSp(vehicle) {
+  const path = await spItemsPath(SP_LIST_VEHICLES);
+  const fields = vehicleToSpFields(vehicle);
+  let itemId = await findVehicleItemId(vehicle.id);
+  if (!itemId) {
+    const res = await graphFetch(path, { method: 'POST', body: { fields } });
+    if (res.status !== 409) { await spJson(res, '車両の登録'); return; }
+    itemId = await findVehicleItemId(vehicle.id);
+    if (!itemId) throw new Error('車両の登録: 409');
+  }
+  await spJson(await graphFetch(`${path}/${itemId}/fields`, { method: 'PATCH', body: fields }), '車両の更新');
+}
+
+function vehicleWriteFailure(err) {
+  return { ok: false, forbidden: err instanceof SpForbiddenError };
+}
+
 async function syncVehiclesFromCloud() {
   try {
-    const res = await firebaseFetch('/vehicles.json');
-    if (!res.ok) throw new Error('Firebase read failed: ' + res.status);
-    const data = await res.json();
-    const list = data ? Object.values(data) : [];
+    const list = (await fetchVehicleItemsFromSp()).map(vehicleFromSpItem).filter((v) => v.id);
     saveVehicles(list);
     return list;
   } catch {
@@ -182,20 +328,14 @@ async function syncVehiclesFromCloud() {
 
 async function pushVehicleToCloud(vehicle) {
   const list = loadVehicles();
-  const now = new Date().toISOString();
   const idx = list.findIndex((v) => v.id === vehicle.id);
   const finalVehicle = idx >= 0
-    ? { ...list[idx], ...vehicle, updatedAt: now }
-    : { ...vehicle, id: vehicle.id || generateId(), createdAt: now, updatedAt: now };
+    ? { ...list[idx], ...vehicle }
+    : { ...vehicle, id: vehicle.id || generateId() };
   try {
-    const res = await firebaseFetch(`/vehicles/${finalVehicle.id}.json`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(finalVehicle)
-    });
-    if (!res.ok) throw new Error('Firebase write failed: ' + res.status);
-  } catch {
-    return { ok: false };
+    await upsertVehicleToSp(finalVehicle);
+  } catch (err) {
+    return vehicleWriteFailure(err);
   }
   const newList = idx >= 0 ? list.map((v, i) => (i === idx ? finalVehicle : v)) : [...list, finalVehicle];
   saveVehicles(newList);
@@ -204,33 +344,53 @@ async function pushVehicleToCloud(vehicle) {
 
 async function deleteVehicleFromCloud(vehicleId) {
   try {
-    const res = await firebaseFetch(`/vehicles/${vehicleId}.json`, { method: 'DELETE' });
-    if (!res.ok) throw new Error('Firebase delete failed: ' + res.status);
-  } catch {
-    return { ok: false };
+    const itemId = await findVehicleItemId(vehicleId);
+    if (itemId) {
+      const path = await spItemsPath(SP_LIST_VEHICLES);
+      const res = await graphFetch(`${path}/${itemId}`, { method: 'DELETE' });
+      if (res.status !== 404) await spJson(res, '車両の削除');
+    }
+  } catch (err) {
+    return vehicleWriteFailure(err);
   }
   const list = loadVehicles().filter((v) => v.id !== vehicleId);
   saveVehicles(list);
   return { ok: true };
 }
 
-// Excel取込の確定時に、マージ済みの車両一覧をまとめて書く。
-// PUTではなくPATCHにしている。PUTは/vehicles全体の置き換えで、データベースのルールで禁止
-// している(1リクエストで全車両を消せる操作のため。firebase/database.rules.json)。PATCHは
-// 「名前を挙げた車両だけをそれぞれ置き換える」操作で、1台ずつ別の書き込みとして評価される
-// ので通る。listに無い車両は消されず残る(listはマージ済みで全車両を含むため実質同じ)。
+// Excel取込の確定時に、マージ済みの車両一覧をまとめて書く。SharePoint の今の内容と比べて
+// 変わった車両・増えた車両だけを、Graph の $batch で20件ずつ送る。listに無い車両は消さない。
 async function pushVehiclesToCloud(list) {
-  const map = {};
-  list.forEach((v) => { map[v.id] = v; });
   try {
-    const res = await firebaseFetch('/vehicles.json', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(map)
+    const path = await spItemsPath(SP_LIST_VEHICLES);
+    const current = new Map();
+    (await fetchVehicleItemsFromSp()).forEach((item) => {
+      const v = vehicleFromSpItem(item);
+      if (v.id) current.set(v.id, { itemId: item.id, fields: JSON.stringify(vehicleToSpFields(v)) });
     });
-    if (!res.ok) throw new Error('Firebase bulk write failed: ' + res.status);
-  } catch {
-    return { ok: false };
+
+    const requests = [];
+    list.forEach((v) => {
+      const fields = vehicleToSpFields(v);
+      const cur = current.get(v.id);
+      if (cur && cur.fields === JSON.stringify(fields)) return;
+      requests.push(cur
+        ? { method: 'PATCH', url: `${path}/${cur.itemId}/fields`, body: fields }
+        : { method: 'POST', url: path, body: { fields } });
+    });
+
+    for (let i = 0; i < requests.length; i += 20) {
+      const chunk = requests.slice(i, i + 20).map((r, n) => ({
+        id: String(n + 1), method: r.method, url: r.url,
+        headers: { 'Content-Type': 'application/json' }, body: r.body
+      }));
+      const data = await spJson(await graphFetch('/$batch', { method: 'POST', body: { requests: chunk } }), '車両の一括保存');
+      const failed = (data.responses || []).filter((r) => r.status >= 300);
+      if (failed.some((r) => r.status === 403)) throw new SpForbiddenError('車両の一括保存: 403');
+      if (failed.length) throw new Error(`車両の一括保存: ${failed.map((r) => r.status).join(',')}`);
+    }
+  } catch (err) {
+    return vehicleWriteFailure(err);
   }
   saveVehicles(list);
   return { ok: true };
