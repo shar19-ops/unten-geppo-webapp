@@ -3,9 +3,9 @@
 // loginRedirect / acquireTokenRedirect を基本にする。トークンのキャッシュは localStorage。
 //
 // クライアントID・テナントIDは秘密の値ではないので、ここにそのまま書いてよい。
-// 情シスから受け取ったら下の2つに記入する(空のままだとサインイン画面に「設定が未完了」と出る)。
-const AUTH_CLIENT_ID = '';
-const AUTH_TENANT_ID = '';
+// Entra ID アプリ「YEC社内アプリ」(シングルテナント)。空にするとサインイン画面に「設定が未完了」と出る。
+const AUTH_CLIENT_ID = '274a5438-f749-42ab-b11a-a32bfe1b2352';
+const AUTH_TENANT_ID = 'f7665abf-ef6f-4427-bda0-3700cd192870';
 
 const GRAPH_SCOPES = ['User.Read', 'https://graph.microsoft.com/Sites.Selected'];
 const GRAPH_BASE_URL = 'https://graph.microsoft.com/v1.0';
