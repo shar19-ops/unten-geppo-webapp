@@ -275,7 +275,7 @@ if (window.caches) {
   caches.keys().then((keys) => keys.forEach((key) => caches.delete(key)));
 }
 
-// アプリ起動処理: 車両マスタをFirebaseから同期してから、QRパラメータの解決・初期画面表示を行う
+// アプリ起動処理: 車両マスタをSharePointから同期してから、QRパラメータの解決・初期画面表示を行う
 // (社有車・私有車問わず?vehicle=<id>(旧方式)または?qrToken=<トークン>(再発行対応の新方式)を
 // 読み取り、運転記録入力へ車両自動選択で遷移する)
 

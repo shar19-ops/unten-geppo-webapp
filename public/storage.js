@@ -1,7 +1,7 @@
 // データアクセス層。vehicles.js/trip-entry.js/report.jsはこのファイルの関数経由でのみ
-// データに触れる。車両マスタはSharePointの「車両マスタ」リストと同期する(syncVehiclesFromCloud等)。
-// 運転記録(月報・給油記録)は、SharePoint移行の手順3まではFirebase Realtime Databaseと
-// 同期する(syncLogDayToCloud/syncLogMetaToCloud/syncMonthlyLogFromCloud等)。
+// データに触れる。車両マスタ・運転記録(月報・給油記録)ともにSharePointのリストと
+// 同期する(syncVehiclesFromCloud/syncLogDayToCloud/syncLogMetaToCloud/syncMonthlyLogFromCloud等)。
+// 管理者向けの提出状況一覧(fetchSubmissionStatusForMonth)だけは、移行の手順4まで Firebase のまま。
 // ローカル保存(localStorage)は常に即座に完了し、クラウド送信はその後バックグラウンドで行う。
 
 const VEHICLES_KEY = 'ug_vehicles';
@@ -92,7 +92,7 @@ function saveVehicles(list) {
   localStorage.setItem(VEHICLES_KEY, JSON.stringify(list));
 }
 
-// ---------------- Firebase Realtime Database(運転記録用。SharePoint移行の手順3で削除する) ----------------
+// ---------------- Firebase Realtime Database(提出状況一覧だけが使用中。SharePoint移行の手順4で削除する) ----------------
 // Firebase SDKは使わず、素のfetch()のみで読み書きする(ビルド不要という既存方針に合わせる)。
 // ルールは firebase/database.rules.json が正(匿名認証必須。コレクション全体の置き換えは禁止)。
 // DB URLの末尾にスラッシュは付けない。
@@ -496,10 +496,161 @@ function listMonthlyLogKeysForVehicle(vehicleRef) {
   return loadLogIndex().filter((e) => e.vehicleRef === vehicleRef);
 }
 
-// ---------------- 運転記録・給油記録のクラウド同期(Firebase Realtime Database) ----------------
-// 月報レコードは日ごとのデータ(/logs/<key>/days/<day>)とそれ以外(/logs/<key>/meta)を
-// 別々のパスに書き込む。こうすることで、Aさんが5日分・Bさんが8日分を別々の端末で
-// 保存しても、Firebase上ではそれぞれ別の場所に書き込まれ、互いの入力を上書きしない。
+// ---------------- 運転記録・給油記録のクラウド同期(SharePoint) ----------------
+// 月報レコードは、日ごとのデータを「運転月報」リスト(1台×1日=1行、Title=`${key}_${day}`)へ、
+// それ以外を「運転月報_月次」リスト(1台×1か月=1行、Title=key)へ書く。こうすることで、
+// Aさんが5日分・Bさんが8日分を別々の端末で保存しても、それぞれ別の行に書き込まれ、
+// 互いの入力を上書きしない。
+//
+// マージの比較には各行の更新日時(lastModifiedDateTime、サーバーの時刻)を使う。送信に成功したら
+// ローカルの updatedAt / metaUpdatedAt もサーバーの更新日時に合わせ、端末の時計のずれで
+// 他の人の後からの入力に負けないようにする。
+const SP_LIST_DAYS = '運転月報';
+const SP_LIST_MONTHS = '運転月報_月次';
+
+// Title → アイテムID。毎回検索しなくて済むように覚えておく(消されていたら検索し直す)
+const spLogItemIds = new Map();
+
+function parseMonthlyLogKey(key) {
+  const m = String(key).match(/^(.*)_(\d+)_(\d+)$/);
+  return m ? { vehicleRef: m[1], year: Number(m[2]), month: Number(m[3]) } : null;
+}
+
+function numberOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function dayToSpFields(key, day, dayData) {
+  const parsed = parseMonthlyLogKey(key);
+  return {
+    Title: `${key}_${day}`,
+    LogKey: key,
+    VehicleRef: parsed.vehicleRef,
+    Year: parsed.year,
+    Month: parsed.month,
+    Day: Number(day),
+    MeterReading: numberOrNull(dayData.meterReading),
+    Destination: dayData.destination || null,
+    Driver: dayData.driver || null,
+    AlcoholBefore: numberOrNull(dayData.alcoholCheckBefore),
+    AlcoholAfter: numberOrNull(dayData.alcoholCheckAfter),
+    FuelAdded: numberOrNull(dayData.fuelAdded),
+    FuelSlipChecked: !!dayData.fuelSlipChecked
+  };
+}
+
+function dayFromSpItem(item) {
+  const f = item.fields || {};
+  const num = (v) => (typeof v === 'number' ? v : null);
+  return {
+    meterReading: num(f.MeterReading),
+    destination: f.Destination || '',
+    driver: f.Driver || '',
+    alcoholCheckBefore: num(f.AlcoholBefore),
+    alcoholCheckAfter: num(f.AlcoholAfter),
+    fuelAdded: num(f.FuelAdded),
+    fuelSlipChecked: f.FuelSlipChecked === true,
+    updatedAt: item.lastModifiedDateTime || null,
+    // 入力した人は SharePoint の「更新者」。取れないときは運転者名
+    updatedBy: (item.lastModifiedBy && item.lastModifiedBy.user && item.lastModifiedBy.user.displayName) || f.Driver || null
+  };
+}
+
+function metaToSpFields(key, metaData) {
+  const parsed = parseMonthlyLogKey(key);
+  return {
+    Title: key,
+    VehicleRef: parsed.vehicleRef,
+    VehicleId: metaData.vehicleId || null,
+    PrivateCarLabel: metaData.privateCarLabel || null,
+    Year: parsed.year,
+    Month: parsed.month,
+    ChecklistMid: JSON.stringify(metaData.checklistMid || []),
+    ChecklistEnd: JSON.stringify(metaData.checklistEnd || []),
+    EndMeter: numberOrNull(metaData.endMeter),
+    IssuerConfirmedAt: metaData.issuerConfirmedAt || null,
+    IssuerStampName: metaData.issuerStampName || null,
+    IssuerStampTitle: metaData.issuerStampTitle || null,
+    IssuerStampDate: isoToSpDate(metaData.issuerStampDate),
+    SafetyManagerConfirmedAt: metaData.safetyManagerConfirmedAt || null,
+    SafetyManagerName: metaData.safetyManagerName || null
+  };
+}
+
+// アプリ内では「未設定」を空文字で持つ(Firebase時代からの約束。画面側はそれを前提にしている)
+function metaFromSpItem(item) {
+  const f = item.fields || {};
+  const parseList = (s) => { try { const v = JSON.parse(s); return Array.isArray(v) ? v : null; } catch { return null; } };
+  return {
+    checklistMid: f.ChecklistMid ? parseList(f.ChecklistMid) : null,
+    checklistEnd: f.ChecklistEnd ? parseList(f.ChecklistEnd) : null,
+    issuerConfirmedAt: f.IssuerConfirmedAt || '',
+    safetyManagerConfirmedAt: f.SafetyManagerConfirmedAt || '',
+    safetyManagerName: f.SafetyManagerName || '',
+    issuerStampName: f.IssuerStampName || '',
+    issuerStampTitle: f.IssuerStampTitle || '',
+    issuerStampDate: spDateToIso(f.IssuerStampDate),
+    endMeter: typeof f.EndMeter === 'number' ? f.EndMeter : '',
+    updatedAt: item.lastModifiedDateTime || null
+  };
+}
+
+async function findSpItemIdByTitle(listName, title) {
+  const path = await spItemsPath(listName);
+  const items = await spGetAll(`${path}?$select=id&$filter=fields/Title eq ${spQuote(title)}`);
+  return items.length ? items[0].id : null;
+}
+
+// Title で探して、あれば PATCH・無ければ POST。同時に2人が新規作成して固有の値の制約で
+// 409 になったら、探し直して PATCH する。戻り値はサーバー側の更新日時(取れなければ null)。
+async function upsertSpItemByTitle(listName, fields) {
+  const path = await spItemsPath(listName);
+  const cacheKey = `${listName}\n${fields.Title}`;
+  const patch = async (itemId) => {
+    const res = await graphFetch(`${path}/${itemId}/fields`, { method: 'PATCH', body: fields });
+    if (res.status === 404) return undefined;
+    const data = await spJson(res, '更新');
+    if (data && data.Modified) return data.Modified;
+    // 応答に更新日時が無ければ読み直す(取れなくても保存自体は成功扱い)
+    try {
+      const item = await spJson(await graphFetch(`${path}/${itemId}?$select=lastModifiedDateTime`), '更新日時の取得');
+      return item.lastModifiedDateTime || null;
+    } catch {
+      return null;
+    }
+  };
+
+  let itemId = spLogItemIds.get(cacheKey) || null;
+  if (itemId) {
+    const modified = await patch(itemId);
+    if (modified !== undefined) return modified;
+    spLogItemIds.delete(cacheKey);
+  }
+  itemId = await findSpItemIdByTitle(listName, fields.Title);
+  if (!itemId) {
+    const res = await graphFetch(path, { method: 'POST', body: { fields } });
+    if (res.status !== 409) {
+      const data = await spJson(res, '登録');
+      spLogItemIds.set(cacheKey, data.id);
+      return data.lastModifiedDateTime || null;
+    }
+    itemId = await findSpItemIdByTitle(listName, fields.Title);
+    if (!itemId) throw new Error('登録: 409');
+  }
+  spLogItemIds.set(cacheKey, itemId);
+  const modified = await patch(itemId);
+  if (modified === undefined) throw new Error('更新: 404');
+  return modified;
+}
+
+// 送った内容がまだローカルの最新なら、ローカルの更新時刻をサーバーの更新日時に揃える
+function adoptServerTime(key, apply) {
+  let record;
+  try { record = JSON.parse(localStorage.getItem(LOG_PREFIX + key)); }
+  catch { record = null; }
+  if (record && apply(record)) writeMonthlyLogRaw(record);
+}
+
 function buildMetaPayload(record) {
   return {
     vehicleId: record.vehicleId,
@@ -520,13 +671,17 @@ function buildMetaPayload(record) {
 }
 
 async function pushLogDayToCloud(key, day, dayData) {
+  if (!dayData || !parseMonthlyLogKey(key)) return { ok: false };
   try {
-    const res = await firebaseFetch(`/logs/${encodeURIComponent(key)}/days/${day}.json`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(dayData)
-    });
-    if (!res.ok) throw new Error('Firebase write failed: ' + res.status);
+    const modified = await upsertSpItemByTitle(SP_LIST_DAYS, dayToSpFields(key, day, dayData));
+    if (modified) {
+      adoptServerTime(key, (record) => {
+        const cur = record.days && record.days[day];
+        if (!cur || cur.updatedAt !== dayData.updatedAt) return false;
+        cur.updatedAt = modified;
+        return true;
+      });
+    }
     return { ok: true };
   } catch {
     return { ok: false };
@@ -534,13 +689,16 @@ async function pushLogDayToCloud(key, day, dayData) {
 }
 
 async function pushLogMetaToCloud(key, metaData) {
+  if (!parseMonthlyLogKey(key)) return { ok: false };
   try {
-    const res = await firebaseFetch(`/logs/${encodeURIComponent(key)}/meta.json`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(metaData)
-    });
-    if (!res.ok) throw new Error('Firebase write failed: ' + res.status);
+    const modified = await upsertSpItemByTitle(SP_LIST_MONTHS, metaToSpFields(key, metaData));
+    if (modified) {
+      adoptServerTime(key, (record) => {
+        if (record.metaUpdatedAt !== metaData.updatedAt) return false;
+        record.metaUpdatedAt = modified;
+        return true;
+      });
+    }
     return { ok: true };
   } catch {
     return { ok: false };
@@ -549,7 +707,7 @@ async function pushLogMetaToCloud(key, metaData) {
 
 // ---------------- 未送信キュー(送信失敗時のリトライ用) ----------------
 // データ自体は既にlocalStorageの月報レコードに保存済み。このキューは
-// 「まだFirebaseに送れていない」という印だけを持つ(entryは{key, type, day})。
+// 「まだクラウド(SharePoint)に送れていない」という印だけを持つ(entryは{key, type, day})。
 const PENDING_LOG_SYNC_KEY = 'ug_pending_log_sync';
 
 function loadPendingLogSync() {
@@ -618,15 +776,30 @@ function syncLogMetaToCloud(key, metaData) {
 // 合成後のレコードを返す。何も変わらなければnullを返す。
 async function syncMonthlyLogFromCloud(vehicleRef, year, month, meta = {}) {
   const key = monthlyLogKey(vehicleRef, year, month);
-  let cloudData;
+  const cloudData = { days: {}, meta: null };
   try {
-    const res = await firebaseFetch(`/logs/${encodeURIComponent(key)}.json`);
-    if (!res.ok) throw new Error('Firebase read failed: ' + res.status);
-    cloudData = await res.json();
+    const select = 'id,lastModifiedDateTime,lastModifiedBy,fields';
+    const [dayItems, monthItems] = await Promise.all([
+      spItemsPath(SP_LIST_DAYS).then((path) => spGetAll(
+        `${path}?$select=${select}&$expand=fields($select=Title,Day,MeterReading,Destination,Driver,AlcoholBefore,AlcoholAfter,FuelAdded,FuelSlipChecked)&$filter=fields/LogKey eq ${spQuote(key)}&$top=100`)),
+      spItemsPath(SP_LIST_MONTHS).then((path) => spGetAll(
+        `${path}?$select=${select}&$expand=fields&$filter=fields/Title eq ${spQuote(key)}`))
+    ]);
+    dayItems.forEach((item) => {
+      const d = Number(item.fields && item.fields.Day);
+      if (d >= 1 && d <= 31) {
+        cloudData.days[d] = dayFromSpItem(item);
+        spLogItemIds.set(`${SP_LIST_DAYS}\n${item.fields.Title}`, item.id);
+      }
+    });
+    if (monthItems.length) {
+      cloudData.meta = metaFromSpItem(monthItems[0]);
+      spLogItemIds.set(`${SP_LIST_MONTHS}\n${key}`, monthItems[0].id);
+    }
   } catch {
     return null;
   }
-  if (!cloudData) return null;
+  if (!Object.keys(cloudData.days).length && !cloudData.meta) return null;
 
   const existingLocal = loadMonthlyLog(vehicleRef, year, month);
   const local = existingLocal || createEmptyMonthlyLog(vehicleRef, year, month, meta);
