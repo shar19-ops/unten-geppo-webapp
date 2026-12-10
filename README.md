@@ -39,7 +39,7 @@ public/
 
 ## データの持ち方(現状の設計方針)
 
-現時点ではDBサーバーを持たないため、すべてのデータはブラウザの **localStorage** に保存する。複数端末(複数のiPhone)で入力した内容は、JSONファイルのエクスポート/インポートで手動統合する(genka-webappと同じ運用パターン)。全画面は `storage.js` の関数経由でのみデータに触れる設計にしているため、将来クラウドDB(Firebase / Microsoft Graph APIなど、社内確認後に選定予定)へ移行する際は `storage.js` の中身を差し替えるだけでよい想定。
+データは端末の **localStorage** に即座に保存し、その後 **SharePoint のリスト**(サイト「社内アプリデータ」の 車両マスタ / 運転月報 / 運転月報_月次)へ Microsoft Graph API で送る。利用者は **Microsoft 365 アカウントでサインイン**する(`auth.js`、MSAL.js のリダイレクト方式)。送れなかった分は未送信キューに残り、電波が戻ったら送り直す。全画面は `storage.js` の関数経由でのみデータに触れる設計。経緯・リスト構成・権限は [docs/sharepoint-migration.md](docs/sharepoint-migration.md) を参照(以前は Firebase Realtime Database を使っていた)。
 
 ## 現在の実装状況
 

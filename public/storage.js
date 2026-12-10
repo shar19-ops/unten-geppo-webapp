@@ -1,7 +1,7 @@
 // データアクセス層。vehicles.js/trip-entry.js/report.jsはこのファイルの関数経由でのみ
 // データに触れる。車両マスタ・運転記録(月報・給油記録)ともにSharePointのリストと
-// 同期する(syncVehiclesFromCloud/syncLogDayToCloud/syncLogMetaToCloud/syncMonthlyLogFromCloud等)。
-// 管理者向けの提出状況一覧(fetchSubmissionStatusForMonth)だけは、移行の手順4まで Firebase のまま。
+// 同期する(syncVehiclesFromCloud/syncLogDayToCloud/syncLogMetaToCloud/syncMonthlyLogFromCloud/
+// fetchSubmissionStatusForMonth等)。通信はすべて auth.js の graphFetch() 経由。
 // ローカル保存(localStorage)は常に即座に完了し、クラウド送信はその後バックグラウンドで行う。
 
 const VEHICLES_KEY = 'ug_vehicles';
@@ -92,81 +92,8 @@ function saveVehicles(list) {
   localStorage.setItem(VEHICLES_KEY, JSON.stringify(list));
 }
 
-// ---------------- Firebase Realtime Database(提出状況一覧だけが使用中。SharePoint移行の手順4で削除する) ----------------
-// Firebase SDKは使わず、素のfetch()のみで読み書きする(ビルド不要という既存方針に合わせる)。
-// ルールは firebase/database.rules.json が正(匿名認証必須。コレクション全体の置き換えは禁止)。
-// DB URLの末尾にスラッシュは付けない。
-const FIREBASE_DB_URL = 'https://unten-geppo-webapp-default-rtdb.firebaseio.com';
-
-// ---------------- Firebase匿名認証 ----------------
-// Firebase SDKは使わず、Identity Toolkit REST APIのみで匿名認証する(既存方針を維持)。
-// 一度サインインしたらリフレッシュトークンをlocalStorageへ保存して使い回し、毎回
-// 新しい匿名ユーザーを作らないようにする。IDトークンは1時間で失効するため、期限が
-// 近ければ同じリフレッシュトークンで更新する(このWeb APIキーはFirebaseの設計上、
-// 公開しても問題ない値。実際のアクセス制御はデータベース側のルールで行う)。
-const FIREBASE_API_KEY = 'AIzaSyDoZPZmb14J2Zu3WXgyD6A8eeSy1Nyz0_g';
-const FIREBASE_REFRESH_TOKEN_KEY = 'ug_firebase_refresh_token';
-
-let cachedIdToken = null;
-let cachedIdTokenExpiresAt = 0;
-let authTokenPromise = null; // 同時に複数箇所から呼ばれても通信を1回にまとめるための共有Promise
-
-async function signInAnonymously() {
-  const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${FIREBASE_API_KEY}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ returnSecureToken: true })
-  });
-  if (!res.ok) throw new Error('Firebase匿名サインインに失敗しました: ' + res.status);
-  const data = await res.json();
-  return { idToken: data.idToken, refreshToken: data.refreshToken, expiresIn: data.expiresIn };
-}
-
-async function refreshAuthToken(refreshToken) {
-  const res = await fetch(`https://securetoken.googleapis.com/v1/token?key=${FIREBASE_API_KEY}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(refreshToken)}`
-  });
-  if (!res.ok) throw new Error('Firebaseトークン更新に失敗しました: ' + res.status);
-  const data = await res.json();
-  return { idToken: data.id_token, refreshToken: data.refresh_token, expiresIn: data.expires_in };
-}
-
-async function ensureAuthToken() {
-  const now = Date.now();
-  if (cachedIdToken && now < cachedIdTokenExpiresAt) return cachedIdToken;
-  if (authTokenPromise) return authTokenPromise;
-
-  authTokenPromise = (async () => {
-    const storedRefreshToken = localStorage.getItem(FIREBASE_REFRESH_TOKEN_KEY);
-    let result;
-    try {
-      result = storedRefreshToken ? await refreshAuthToken(storedRefreshToken) : await signInAnonymously();
-    } catch {
-      // 保存済みのリフレッシュトークンが無効化されている場合等は、新規サインインへフォールバックする
-      result = await signInAnonymously();
-    }
-    cachedIdToken = result.idToken;
-    cachedIdTokenExpiresAt = now + Number(result.expiresIn) * 1000 - 60000; // 60秒手前で期限切れ扱いにする
-    localStorage.setItem(FIREBASE_REFRESH_TOKEN_KEY, result.refreshToken);
-    return cachedIdToken;
-  })();
-
-  try {
-    return await authTokenPromise;
-  } finally {
-    authTokenPromise = null;
-  }
-}
-
-// Firebase Realtime DatabaseへのURLを認証トークン付きで組み立てて呼び出すヘルパー。
-// 以降のFirebase呼び出しは、直接fetchせず必ずこれ経由にする。
-async function firebaseFetch(path, options = {}) {
-  const token = await ensureAuthToken();
-  const sep = path.includes('?') ? '&' : '?';
-  return fetch(`${FIREBASE_DB_URL}${path}${sep}auth=${token}`, options);
-}
+// Firebase 時代の匿名サインインのトークンが端末に残っていれば消す(SharePoint へ移行済みで使わない)
+localStorage.removeItem('ug_firebase_refresh_token');
 
 // ---------------- SharePoint(Microsoft Graph)共通 ----------------
 // docs/sharepoint-migration.md の 5-2。通信は auth.js の graphFetch() だけを使う。
@@ -851,25 +778,26 @@ async function syncMonthlyLogFromCloud(vehicleRef, year, month, meta = {}) {
 }
 
 // ---------------- 管理者向け:月次の全車両提出状況一覧 ----------------
-// 指定年月の全車両分の提出状況(meta)だけをまとめて取得する。日々の運転記録(days)は
-// 一覧表示に不要なため取得しない。/logs.jsonを1回だけ読み、キー末尾が"_year_month"の
-// ものだけ拾う(vehicleRef自体にアンダースコアを含んでいても、末尾一致で安全に元の
-// vehicleRefへ戻せる)。
+// 指定年月の全車両分の提出状況だけを「運転月報_月次」から取得する(日々の運転記録は読まない)。
+// 戻り値は vehicleRef → 状況 の Map。失敗したら null。
+// Year・Month の列にはインデックスが無いため Prefer ヘッダーが要る。1か月=車両台数ぶんの行しか
+// 返らないので当面は問題ないが、リストが5,000件を超えたら Year・Month にもインデックスを追加すること。
 async function fetchSubmissionStatusForMonth(year, month) {
-  const suffix = `_${year}_${month}`;
   try {
-    const res = await firebaseFetch('/logs.json');
-    if (!res.ok) throw new Error('Firebase read failed: ' + res.status);
-    const data = await res.json();
+    const path = await spItemsPath(SP_LIST_MONTHS);
+    const items = await spGetAll(
+      `${path}?$select=id,fields&$expand=fields($select=VehicleRef,IssuerConfirmedAt,SafetyManagerConfirmedAt,SafetyManagerName)` +
+      `&$filter=fields/Year eq ${Number(year)} and fields/Month eq ${Number(month)}&$top=500`,
+      { Prefer: 'HonorNonIndexedQueriesWarningMayFailRandomly' }
+    );
     const map = new Map();
-    Object.entries(data || {}).forEach(([key, entry]) => {
-      if (!key.endsWith(suffix)) return;
-      const vehicleRef = key.slice(0, -suffix.length);
-      const meta = (entry && entry.meta) || {};
-      map.set(vehicleRef, {
-        issuerConfirmedAt: meta.issuerConfirmedAt || '',
-        safetyManagerConfirmedAt: meta.safetyManagerConfirmedAt || '',
-        safetyManagerName: meta.safetyManagerName || ''
+    items.forEach((item) => {
+      const f = item.fields || {};
+      if (!f.VehicleRef) return;
+      map.set(f.VehicleRef, {
+        issuerConfirmedAt: f.IssuerConfirmedAt || '',
+        safetyManagerConfirmedAt: f.SafetyManagerConfirmedAt || '',
+        safetyManagerName: f.SafetyManagerName || ''
       });
     });
     return map;
@@ -880,8 +808,8 @@ async function fetchSubmissionStatusForMonth(year, month) {
 
 // ---------------- 発行者確認イベント(Teams通知連携) ----------------
 // Microsoft Teamsのワークフロー(Webhook)のURL。このリポジトリは公開設定のため、
-// このURLも第三者から閲覧可能な状態になるが、既存のFIREBASE_DB_URL・ADMIN_PASSWORDと
-// 同じ考え方で許容する(ユーザー確認済み)。
+// このURLも第三者から閲覧可能な状態になるが、ADMIN_PASSWORDと同じ考え方で許容する
+// (ユーザー確認済み)。
 const TEAMS_WEBHOOK_URL = 'https://defaultf7665abfef6f4427bda03700cd1928.70.environment.api.powerplatform.com:443/powerautomate/automations/direct/cu/25/workflows/8e6b8aa3a4e24d6b98db15901c7b1cdd/triggers/manual/paths/invoke?api-version=1&sp=%2Ftriggers%2Fmanual%2Frun&sv=1.0&sig=JiF36FqrgyE5Rzw1FyMQz5zxHz52wCN-zOAuSEJNzd4';
 
 // 一時停止中(再開する場合はtrueに戻す)。Webhook設定自体は変更していない。
